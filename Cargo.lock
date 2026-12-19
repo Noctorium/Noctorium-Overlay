@@ -1366,12 +1366,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "noctorium-client"
+version = "0.70.0"
+source = "git+https://github.com/Noctorium/noctorium-client#35e82b90b62643592a7c50211e4525657bbc54cf"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tungstenite",
+ "url",
+]
+
+[[package]]
 name = "noctorium-overlay"
 version = "0.69.0"
 dependencies = [
  "eframe",
  "global-hotkey",
  "image",
+ "noctorium-client",
  "raw-window-handle",
  "serde",
  "serde_json",

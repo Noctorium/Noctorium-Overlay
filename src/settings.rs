@@ -54,6 +54,12 @@ pub struct Settings {
     pub hotkey_like: String,
     pub hotkey_volume_up: String,
     pub hotkey_volume_down: String,
+    /// The full-screen layer (see layer.rs): its hotkey, how dark the game goes behind it (0-100), its panels, and the
+    /// panels pinned to stay over the game once it closes. Panels: nowPlaying, queue, search, lyrics, library.
+    pub hotkey_full_screen: String,
+    pub full_dim: u32,
+    pub full_panels: Vec<String>,
+    pub pinned: Vec<String>,
 }
 
 impl Default for Settings {
@@ -104,6 +110,10 @@ impl Default for Settings {
             hotkey_like: String::new(),
             hotkey_volume_up: String::new(),
             hotkey_volume_down: String::new(),
+            hotkey_full_screen: "alt+shift+KeyO".into(),
+            full_dim: 55,
+            full_panels: PANELS.iter().map(|p| p.to_string()).collect(),
+            pinned: Vec::new(),
         }
     }
 }
@@ -118,7 +128,11 @@ pub enum Action {
     Like,
     VolumeUp,
     VolumeDown,
+    FullScreen,
 }
+
+/// The full-screen layer's panels, in the order they are laid out at first.
+pub const PANELS: [&str; 5] = ["nowPlaying", "queue", "search", "lyrics", "library"];
 
 impl Settings {
     pub fn hotkeys(&self) -> Vec<(Action, &str)> {
@@ -130,6 +144,7 @@ impl Settings {
             (Action::Like, &self.hotkey_like),
             (Action::VolumeUp, &self.hotkey_volume_up),
             (Action::VolumeDown, &self.hotkey_volume_down),
+            (Action::FullScreen, &self.hotkey_full_screen),
         ]
         .into_iter()
         .map(|(action, key)| (action, key.trim()))
@@ -242,6 +257,20 @@ impl SettingsFile {
         Some(read(path))
     }
 
+    /// The panels pinned over the game, kept in the file with everything else as it is.
+    pub fn save_pinned(&mut self, pinned: &[String]) {
+        self.write(|all| all["pinned"] = serde_json::json!(pinned));
+    }
+
+    fn write(&mut self, change: impl FnOnce(&mut serde_json::Value)) {
+        let Some(path) = &self.path else { return };
+        let mut all: serde_json::Value = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+        change(&mut all);
+        if let Ok(text) = serde_json::to_string_pretty(&all) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
     /// Where the overlay was dragged to, kept in the file with everything else as it is.
     pub fn save_place(&mut self, x: i32, y: i32) {
         let Some(path) = &self.path else { return };
@@ -289,7 +318,8 @@ mod tests {
         assert_eq!(settings.corner, "bottomRight");
         assert_eq!(settings.scale, 150);
         assert_eq!(settings.width, 340);
-        assert_eq!(settings.hotkeys(), vec![(Action::Controls, "alt+shift+KeyN")]);
+        assert_eq!(settings.hotkeys(), vec![(Action::Controls, "alt+shift+KeyN"), (Action::FullScreen, "alt+shift+KeyO")]);
+        assert_eq!(settings.full_panels.len(), 5);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod layer;
 mod remote;
 mod settings;
 
@@ -160,31 +161,32 @@ fn fetch_cover(address: &str, song: &str) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
-/// The screens' work areas (left, top, width, height) in pixels, the main one first; empty where they cannot be had.
+/// The screens' work areas (left, top, width, height) in pixels, the main one first, or with `whole` the whole screens, taskbar and all, for the full-screen layer.
 #[cfg(windows)]
-fn screens() -> Vec<[f32; 4]> {
+fn areas(whole: bool) -> Vec<[f32; 4]> {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> i32 {
+        let (found, whole) = unsafe { &mut *(found as *mut (Vec<([f32; 4], bool)>, bool)) };
         let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         // SAFETY: found is the Vec below, for the length of EnumDisplayMonitors.
         if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-            let found = unsafe { &mut *(found as *mut Vec<([f32; 4], bool)>) };
-            let r = info.rcWork;
+            let r = if *whole { info.rcMonitor } else { info.rcWork };
             found.push(([r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32], info.dwFlags & 1 != 0));
         }
         1
     }
-    let mut found: Vec<([f32; 4], bool)> = Vec::new();
+    let mut found: (Vec<([f32; 4], bool)>, bool) = (Vec::new(), whole);
     // SAFETY: the callback writes only to `found`, which outlives the call.
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut found as *mut _ as LPARAM) };
+    let mut found = found.0;
     found.sort_by_key(|(_, main)| !main);
     found.into_iter().map(|(area, _)| area).collect()
 }
 
 #[cfg(not(windows))]
-fn screens() -> Vec<[f32; 4]> {
+fn areas(_whole: bool) -> Vec<[f32; 4]> {
     // shortcut: only the screen the overlay is on, elsewhere than Windows; enumerate monitors there if asked for.
     Vec::new()
 }
@@ -235,6 +237,11 @@ struct Overlay {
     placed: Option<egui::Pos2>,
     /// The window, on Windows: see [`Overlay::show_layered`].
     hwnd: Option<isize>,
+    /// Everything Noctorium said, as noctorium-client reads it, for the full-screen layer's panels.
+    full: Arc<Mutex<noctorium_client::State>>,
+    layer: layer::Layer,
+    /// The card's size when last drawn, to place it inside the window while that covers the screen.
+    card_size: Vec2,
 }
 
 /// The window's handle, on Windows.
@@ -264,10 +271,16 @@ impl Overlay {
         ctx.set_visuals(egui::Visuals::dark());
         fonts(ctx);
         let now = Arc::new(Mutex::new(Now::default()));
+        let full = Arc::new(Mutex::new(noctorium_client::State::default()));
         let address = remote::address(std::env::var("NOCTORIUM_ADDRESS").ok()).ok();
         let remote = address.as_ref().map(|address| {
-            let (now, ctx) = (now.clone(), ctx.clone());
+            let (now, full, ctx) = (now.clone(), full.clone(), ctx.clone());
             Remote::connect(address, move |news| {
+                match &news {
+                    News::Part(name, data) => full.lock().unwrap().apply(&noctorium_client::News::Part(name.clone(), data.clone())),
+                    News::Lost => full.lock().unwrap().apply(&noctorium_client::News::Lost),
+                    News::Notice(..) => false,
+                };
                 now.lock().unwrap().take(news);
                 ctx.request_repaint();
             })
@@ -299,6 +312,9 @@ impl Overlay {
             size: Vec2::ZERO,
             placed: None,
             hwnd: hwnd(cc),
+            full,
+            layer: layer::Layer::default(),
+            card_size: Vec2::ZERO,
         };
         let first = overlay.file.changed().unwrap_or_default();
         overlay.apply(ctx, first);
@@ -357,6 +373,7 @@ impl Overlay {
         };
         match action {
             Action::Controls => self.open = !self.open,
+            Action::FullScreen => self.layer.toggle(),
             Action::PlayPause => self.command(json!({ "type": "toggle" })),
             Action::Next => self.command(json!({ "type": "next" })),
             Action::Previous => self.command(json!({ "type": "previous" })),
@@ -535,6 +552,39 @@ impl Overlay {
         }
     }
 
+    /// The overlay's screen in points (left, top, width, height): its work area, or with `whole` all of it.
+    fn screen_area(&self, ctx: &egui::Context, whole: bool) -> [f32; 4] {
+        let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+        let found = areas(whole);
+        match found.get(self.settings.screen).or(found.first()) {
+            Some([x, y, w, h]) => [x / points, y / points, w / points, h / points],
+            None => {
+                let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+                [0.0, 0.0, monitor.x, monitor.y]
+            }
+        }
+    }
+
+    fn whole_screen(&self, ctx: &egui::Context) -> [f32; 4] {
+        self.screen_area(ctx, true)
+    }
+
+    fn work_area(&self, ctx: &egui::Context) -> [f32; 4] {
+        self.screen_area(ctx, false)
+    }
+
+    /// The full-screen layer, or the panels pinned over the game, on the overlay's screen (see layer.rs).
+    fn full_screen(&mut self, ctx: &egui::Context, cover: Option<egui::TextureId>, colours: ([u8; 3], [u8; 3], [u8; 3]), screen: [f32; 4]) {
+        let state = self.full.lock().unwrap().clone();
+        let asks = self.layer.draw(ctx, layer::Frame { state: &state, settings: &self.settings, cover, colours, screen });
+        for command in asks.commands {
+            self.command(command);
+        }
+        if let Some(pinned) = asks.pinned {
+            self.file.save_pinned(&pinned);
+            self.settings.pinned = pinned;
+        }
+    }
     /// The window fitted to the card and put where the settings say, once the card's size is known.
     fn place(&mut self, ctx: &egui::Context, card: Vec2) {
         let size = card + Vec2::splat(PAD * 2.0);
@@ -543,15 +593,7 @@ impl Overlay {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             self.placed = None;
         }
-        let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
-        let area = match screens().get(self.settings.screen).or(screens().first()) {
-            Some([x, y, w, h]) => [x / points, y / points, w / points, h / points],
-            None => {
-                let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
-                [0.0, 0.0, monitor.x, monitor.y]
-            }
-        };
-        let [x, y] = settings::place(&self.settings, area, [size.x, size.y]);
+        let [x, y] = settings::place(&self.settings, self.work_area(ctx), [size.x, size.y]);
         let wanted = egui::pos2(x - if self.settings.corner == "custom" { 0.0 } else { PAD }, y - if self.settings.corner == "custom" { 0.0 } else { PAD });
         if self.settings.moving {
             // Dragged by the window system: where it ends up is written back, which makes it the overlay's place.
@@ -607,7 +649,9 @@ impl eframe::App for Overlay {
                 self.act(action);
             }
         }
-        let takes_clicks = self.open || self.settings.moving;
+        // The full-screen layer, or panels pinned over the game: the window covers the screen (see layer.rs).
+        let full = self.remote.is_some() && self.layer.shown(&self.settings);
+        let takes_clicks = if full { self.layer.open } else { self.open || self.settings.moving };
         if self.passthrough != Some(!takes_clicks) {
             self.passthrough = Some(!takes_clicks);
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!takes_clicks));
@@ -626,7 +670,11 @@ impl eframe::App for Overlay {
         let ([br, bg, bb], _, [ar, ag, ab]) = colours;
         let scale = s.scale as f32 / 100.0;
         let mut card = Vec2::ZERO;
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+        let screen = self.whole_screen(ctx);
+        if full {
+            self.full_screen(ctx, cover, colours, screen);
+        }
+        let draw = |ui: &mut egui::Ui, overlay: &mut Overlay, card: &mut Vec2| {
             if alpha <= 0.0 {
                 return;
             }
@@ -648,15 +696,41 @@ impl eframe::App for Overlay {
             }
             let shown = frame.show(ui, |ui| {
                 ui.set_width(s.width as f32 * scale);
-                self.card(ui, cover, colours);
+                overlay.card(ui, cover, colours);
             });
-            card = shown.response.rect.size() - Vec2::splat(PAD * 2.0);
-            if s.moving && shown.response.interact(Sense::drag()).drag_started() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            *card = shown.response.rect.size() - Vec2::splat(PAD * 2.0);
+            if s.moving && !full && shown.response.interact(Sense::drag()).drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
-        });
-        if card != Vec2::ZERO {
-            self.place(ctx, card);
+        };
+        if full {
+            // The card where it always is, inside the window that now covers its screen.
+            let size = self.card_size + Vec2::splat(PAD * 2.0);
+            let [x, y] = settings::place(&s, self.work_area(ctx), [size.x, size.y]);
+            let inset = if s.corner == "custom" { 0.0 } else { PAD };
+            let at = egui::pos2(x - inset - screen[0], y - inset - screen[1]);
+            // Under the open layer its Now playing panel stands for it.
+            if !self.layer.open {
+                egui::Area::new(egui::Id::new("card")).fixed_pos(at).order(egui::Order::Foreground).show(ctx, |ui| draw(ui, self, &mut card));
+            }
+            if card != Vec2::ZERO {
+                self.card_size = card;
+            }
+            // A pixel short of the screen: a GL window that covers it exactly is flipped full screen by the driver,
+            // which shows its first frame and no later one.
+            let (origin, whole) = (egui::pos2(screen[0], screen[1]), Vec2::new(screen[2], screen[3] - 1.0));
+            if self.placed != Some(origin) || (self.size - whole).length() > 1.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(origin));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(whole));
+                self.placed = Some(origin);
+                self.size = whole;
+            }
+        } else {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| draw(ui, self, &mut card));
+            if card != Vec2::ZERO {
+                self.card_size = card;
+                self.place(ctx, card);
+            }
         }
         // Often enough for the time, the show modes and the settings file to be followed.
         ctx.request_repaint_after(Duration::from_millis(if playing && shown { 250 } else { 500 }));
