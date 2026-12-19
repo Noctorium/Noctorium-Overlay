@@ -1,0 +1,27 @@
+[package]
+name = "noctorium-overlay"
+version = "0.67.0"
+edition = "2021"
+description = "Noctorium Overlay: now playing, the controls and the queue over a game, as a front-end of Noctorium"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+# A transparent, always-on-top window that clicks go through. OpenGL: transparency is surest there on Windows.
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
+# The hotkey that brings up the controls while a game has the keyboard. Its own window, no hooks into anything.
+global-hotkey = "0.7"
+# Noctorium's /api/live, on this computer only, so no TLS. As Noctorium Rust.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+serde_json = "1"
+url = "2"
+raw-window-handle = "0.6"
+
+[target."cfg(windows)".dependencies]
+# Click-through makes the window layered, and a layered window with no opacity set is never drawn.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
