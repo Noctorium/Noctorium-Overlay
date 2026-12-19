@@ -259,9 +259,28 @@ fn read(path: &Path) -> Settings {
     std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
 }
 
+/// A hotkey as people write it: "alt+shift+KeyN" is "Alt+Shift+N".
+pub fn key_name(hotkey: &str) -> String {
+    hotkey
+        .split('+')
+        .map(|part| {
+            let part = part.trim();
+            let part = part.strip_prefix("Key").or_else(|| part.strip_prefix("Digit")).unwrap_or(part);
+            let mut letters = part.chars();
+            letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+        })
+        .collect::<Vec<String>>()
+        .join("+")
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkeys_read_as_people_write_them() {
+        assert_eq!(key_name("alt+shift+KeyN"), "Alt+Shift+N");
+        assert_eq!(key_name("ctrl+Digit5"), "Ctrl+5");
+    }
     use std::time::Duration;
 
     #[test]

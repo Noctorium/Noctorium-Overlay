@@ -84,7 +84,8 @@ impl Now {
                 self.lost = false;
                 match name.as_str() {
                     "playback" => {
-                        let key = data["track"]["queueKey"].as_str().map(str::to_string);
+                        // queueKey is empty for a song played straight from a page, so the song's own key stands in.
+                        let key = ["queueKey", "key"].iter().find_map(|k| data["track"][k].as_str().filter(|s| !s.is_empty())).map(str::to_string);
                         if key != self.key {
                             self.changed = key.as_ref().map(|_| Instant::now());
                             self.key = key;
@@ -458,7 +459,7 @@ impl Overlay {
                 if s.moving {
                     ui.label(RichText::new("Drag me where you want me. Switch “Move it” off in Noctorium when done.").color(accent).size(size * 0.7));
                 } else if !self.open && s.show_hint && !pill {
-                    let hint = self.hotkey_problem.clone().unwrap_or_else(|| if s.hotkey_controls.is_empty() { String::new() } else { format!("{}: controls", s.hotkey_controls) });
+                    let hint = self.hotkey_problem.clone().unwrap_or_else(|| if s.hotkey_controls.is_empty() { String::new() } else { format!("{}: controls", settings::key_name(&s.hotkey_controls)) });
                     if !hint.is_empty() {
                         ui.label(RichText::new(hint).color(fainter).size(size * 0.65));
                     }
