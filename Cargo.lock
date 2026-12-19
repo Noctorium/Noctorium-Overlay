@@ -1069,6 +1069,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1369,7 +1371,9 @@ version = "0.68.0"
 dependencies = [
  "eframe",
  "global-hotkey",
+ "image",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "tungstenite",
  "url",

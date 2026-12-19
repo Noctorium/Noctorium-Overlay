@@ -2,23 +2,30 @@
 //!
 //! A window of its own -- transparent, always on top, and one clicks go through -- so nothing is injected into the
 //! game and no graphics API is hooked: it shows over windowed and borderless games, not exclusive fullscreen ones.
-//! Noctorium opens it from Settings › Front end with its player page's address in `NOCTORIUM_ADDRESS`; the overlay
-//! plays nothing itself (see remote.rs). Alt+Shift+N brings up the controls and the queue, and takes them away.
+//! Noctorium starts it from Settings › Noctorium Overlay with its player page's address in `NOCTORIUM_ADDRESS` and
+//! its settings file in `NOCTORIUM_OVERLAY_SETTINGS` (see settings.rs); the overlay plays nothing itself (see
+//! remote.rs) and reaches nothing but this computer, its cover included.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod remote;
+mod settings;
 
-use eframe::egui;
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
+use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use remote::{News, Remote};
 use serde_json::{json, Value};
+use settings::{Action, Settings, SettingsFile};
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::str::FromStr;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const HOTKEY_NAME: &str = "Alt+Shift+N";
+/// Room round the card for its shadow and glow, inside the window.
+const PAD: f32 = 14.0;
 
 /// A song as the overlay shows it: its title and its artists.
 fn song(wire: &Value) -> Option<(String, String)> {
@@ -30,17 +37,42 @@ fn song(wire: &Value) -> Option<(String, String)> {
     Some((title, artist))
 }
 
+/// The key Noctorium's likes part names a song by, as the web player's likeKey.
+fn like_key(track: &Value) -> Option<String> {
+    let id = track["id"].as_str()?;
+    let prefix = match track["provider"].as_str()? {
+        "YOUTUBE_MUSIC" | "YOUTUBE_VIDEO" => "yt",
+        "SOUNDCLOUD" => "sc",
+        "SPOTIFY" => "spotify",
+        "BANDCAMP" => "bc",
+        "VK" => "vk",
+        "APPLE_MUSIC" => "am",
+        "DEEZER" => "dz",
+        "TIDAL" => "td",
+        _ => "local",
+    };
+    Some(format!("{prefix}:{id}"))
+}
+
 /// What Noctorium last said that the overlay shows.
 #[derive(Default)]
 struct Now {
+    track: Value,
     song: Option<(String, String)>,
+    /// The song's queue key: a new one is a new song, and a new cover.
+    key: Option<String>,
+    changed: Option<Instant>,
     playing: bool,
     position_ms: i64,
     duration_ms: i64,
+    volume: f32,
     /// When the position was said, so it moves on between messages.
     said: Option<Instant>,
     queue: Vec<(String, String)>,
     current: Option<usize>,
+    shuffle: bool,
+    repeat: String,
+    likes: HashSet<String>,
     lost: bool,
     notice: Option<(String, bool, Instant)>,
 }
@@ -52,15 +84,27 @@ impl Now {
                 self.lost = false;
                 match name.as_str() {
                     "playback" => {
+                        let key = data["track"]["queueKey"].as_str().map(str::to_string);
+                        if key != self.key {
+                            self.changed = key.as_ref().map(|_| Instant::now());
+                            self.key = key;
+                        }
+                        self.track = data["track"].clone();
                         self.song = song(&data["track"]);
                         self.playing = data["status"] == "playing";
                         self.position_ms = data["positionMs"].as_i64().unwrap_or(0);
                         self.duration_ms = data["durationMs"].as_i64().unwrap_or(0);
+                        self.volume = data["volume"].as_f64().unwrap_or(1.0) as f32;
                         self.said = Some(Instant::now());
                     }
                     "queue" => {
                         self.queue = data["tracks"].as_array().map(|all| all.iter().filter_map(song).collect()).unwrap_or_default();
                         self.current = data["currentIndex"].as_i64().and_then(|i| usize::try_from(i).ok()).filter(|&i| i < self.queue.len());
+                        self.shuffle = data["shuffle"].as_bool().unwrap_or(false);
+                        self.repeat = data["repeat"].as_str().unwrap_or("OFF").to_string();
+                    }
+                    "likes" => {
+                        self.likes = data["keys"].as_array().map(|all| all.iter().filter_map(|k| k.as_str().map(str::to_string)).collect()).unwrap_or_default();
                     }
                     _ => {}
                 }
@@ -79,6 +123,14 @@ impl Now {
         let position = self.position_ms + moved;
         if self.duration_ms > 0 { position.min(self.duration_ms) } else { position }
     }
+
+    fn liked(&self) -> bool {
+        like_key(&self.track).is_some_and(|key| self.likes.contains(&key))
+    }
+
+    fn up_next(&self) -> Option<&(String, String)> {
+        self.queue.get(self.current? + 1)
+    }
 }
 
 fn clock(ms: i64) -> String {
@@ -86,16 +138,100 @@ fn clock(ms: i64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
+/// The playing song's cover from Noctorium's own server (`/api/cover`), so the overlay reaches nothing else.
+fn fetch_cover(address: &str, song: &str) -> Option<egui::ColorImage> {
+    let page = url::Url::parse(address).ok()?;
+    let key = page.query_pairs().find(|(name, _)| name == "key")?.1.into_owned();
+    let mut asked = page.join("/api/cover").ok()?;
+    asked.query_pairs_mut().append_pair("key", &key).append_pair("song", song);
+    let socket = *page.socket_addrs(|| None).ok()?.first()?;
+    let mut stream = std::net::TcpStream::connect_timeout(&socket, Duration::from_secs(3)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(20))).ok()?;
+    let path = format!("{}?{}", asked.path(), asked.query()?);
+    write!(stream, "GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).ok()?;
+    let split = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+    if !reply.starts_with(b"HTTP/1.1 200") && !reply.starts_with(b"HTTP/1.0 200") {
+        return None;
+    }
+    let image = image::load_from_memory(&reply[split + 4..]).ok()?.thumbnail(256, 256).to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
+}
+
+/// The screens' work areas (left, top, width, height) in pixels, the main one first; empty where they cannot be had.
+#[cfg(windows)]
+fn screens() -> Vec<[f32; 4]> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> i32 {
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        // SAFETY: found is the Vec below, for the length of EnumDisplayMonitors.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
+            let found = unsafe { &mut *(found as *mut Vec<([f32; 4], bool)>) };
+            let r = info.rcWork;
+            found.push(([r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32], info.dwFlags & 1 != 0));
+        }
+        1
+    }
+    let mut found: Vec<([f32; 4], bool)> = Vec::new();
+    // SAFETY: the callback writes only to `found`, which outlives the call.
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut found as *mut _ as LPARAM) };
+    found.sort_by_key(|(_, main)| !main);
+    found.into_iter().map(|(area, _)| area).collect()
+}
+
+#[cfg(not(windows))]
+fn screens() -> Vec<[f32; 4]> {
+    // shortcut: only the screen the overlay is on, elsewhere than Windows; enumerate monitors there if asked for.
+    Vec::new()
+}
+
+/// System typefaces when there are some: egui's own has no bold.
+fn fonts(ctx: &egui::Context) {
+    let candidates: &[(&str, &[&str])] = &[
+        ("regular", &["C:\\Windows\\Fonts\\segoeui.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf"]),
+        ("bold", &["C:\\Windows\\Fonts\\segoeuib.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"]),
+    ];
+    let mut definitions = egui::FontDefinitions::default();
+    for (name, paths) in candidates {
+        let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) else { continue };
+        definitions.font_data.insert(name.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+        let family = if *name == "regular" { egui::FontFamily::Proportional } else { egui::FontFamily::Name("bold".into()) };
+        // egui's own after it, for the symbols on the buttons.
+        let fallback = if *name == "bold" { definitions.families[&egui::FontFamily::Proportional].clone() } else { Vec::new() };
+        let list = definitions.families.entry(family).or_default();
+        list.insert(0, name.to_string());
+        list.extend(fallback);
+    }
+    definitions.families.entry(egui::FontFamily::Name("bold".into())).or_insert_with(|| vec!["Ubuntu-Light".into()]);
+    ctx.set_fonts(definitions);
+}
+
+/// A song's cover, or that it could not be had.
+type Arrived = (String, Option<egui::ColorImage>);
+
 struct Overlay {
     now: Arc<Mutex<Now>>,
     /// None when not opened by Noctorium: then the overlay says only that.
     remote: Option<Remote>,
+    address: Option<String>,
+    file: SettingsFile,
+    settings: Settings,
     /// The controls and the queue, which take clicks; otherwise only now playing, which clicks go through.
     open: bool,
-    pressed: Receiver<()>,
-    /// Kept for as long as the hotkey should work.
-    _hotkeys: Option<GlobalHotKeyManager>,
+    pressed: Receiver<u32>,
+    manager: Option<GlobalHotKeyManager>,
+    hotkeys: Vec<(HotKey, Action)>,
     hotkey_problem: Option<String>,
+    cover: Option<(String, egui::TextureHandle)>,
+    cover_wanted: Option<String>,
+    cover_arrived: Arc<Mutex<Option<Arrived>>>,
+    /// What was last asked of the window, so it is asked again only when it changes.
+    passthrough: Option<bool>,
+    size: Vec2,
+    placed: Option<egui::Pos2>,
     /// The window, on Windows: see [`Overlay::show_layered`].
     hwnd: Option<isize>,
 }
@@ -125,106 +261,335 @@ impl Overlay {
     fn new(cc: &eframe::CreationContext) -> Overlay {
         let ctx = &cc.egui_ctx;
         ctx.set_visuals(egui::Visuals::dark());
+        fonts(ctx);
         let now = Arc::new(Mutex::new(Now::default()));
-        let remote = remote::address(std::env::var("NOCTORIUM_ADDRESS").ok()).ok().map(|address| {
+        let address = remote::address(std::env::var("NOCTORIUM_ADDRESS").ok()).ok();
+        let remote = address.as_ref().map(|address| {
             let (now, ctx) = (now.clone(), ctx.clone());
-            Remote::connect(&address, move |news| {
+            Remote::connect(address, move |news| {
                 now.lock().unwrap().take(news);
                 ctx.request_repaint();
             })
         });
         let (tell, pressed) = channel();
-        let hotkey = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyN);
         let wake = ctx.clone();
         GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-            if event.id == hotkey.id() && event.state == HotKeyState::Pressed {
-                let _ = tell.send(());
+            if event.state == HotKeyState::Pressed {
+                let _ = tell.send(event.id);
                 wake.request_repaint();
             }
         }));
-        let (hotkeys, hotkey_problem) = match GlobalHotKeyManager::new().and_then(|m| m.register(hotkey).map(|_| m)) {
-            Ok(m) => (Some(m), None),
-            Err(e) => (None, Some(format!("{HOTKEY_NAME} is not free ({e}).")))
+        let file = SettingsFile::new(std::env::var_os("NOCTORIUM_OVERLAY_SETTINGS").map(Into::into));
+        let mut overlay = Overlay {
+            now,
+            remote,
+            address,
+            file,
+            settings: Settings::default(),
+            open: false,
+            pressed,
+            manager: GlobalHotKeyManager::new().ok(),
+            hotkeys: Vec::new(),
+            hotkey_problem: None,
+            cover: None,
+            cover_wanted: None,
+            cover_arrived: Arc::new(Mutex::new(None)),
+            passthrough: None,
+            size: Vec2::ZERO,
+            placed: None,
+            hwnd: hwnd(cc),
         };
-        Overlay { now, remote, open: false, pressed, _hotkeys: hotkeys, hotkey_problem, hwnd: hwnd(cc) }
+        let first = overlay.file.changed().unwrap_or_default();
+        overlay.apply(ctx, first);
+        overlay
     }
 
-    fn command(&self, kind: &str) {
+    /// New settings: the hotkeys registered again and the writing sized to the overlay's scale.
+    fn apply(&mut self, ctx: &egui::Context, settings: Settings) {
+        let keys_changed = self.settings.hotkeys() != settings.hotkeys() || self.hotkeys.is_empty();
+        self.settings = settings;
+        let scale = self.settings.scale as f32 / 100.0;
+        let mut style = egui::Style { visuals: egui::Visuals::dark(), ..Default::default() };
+        for font in style.text_styles.values_mut() {
+            font.size *= scale;
+        }
+        style.spacing.item_spacing *= scale;
+        style.spacing.button_padding *= scale;
+        style.spacing.interact_size *= scale;
+        ctx.set_style(style);
+        if keys_changed {
+            self.register();
+        }
+        self.placed = None;
+    }
+
+    fn register(&mut self) {
+        let Some(manager) = &self.manager else {
+            self.hotkey_problem = Some("Hotkeys are not available here.".into());
+            return;
+        };
+        let old: Vec<HotKey> = self.hotkeys.drain(..).map(|(key, _)| key).collect();
+        let _ = manager.unregister_all(&old);
+        let mut problems = Vec::new();
+        for (action, name) in self.settings.hotkeys() {
+            match HotKey::from_str(name) {
+                Ok(key) => match manager.register(key) {
+                    Ok(()) => self.hotkeys.push((key, action)),
+                    Err(_) => problems.push(format!("{name} is taken")),
+                },
+                Err(_) => problems.push(format!("{name} is not a key")),
+            }
+        }
+        self.hotkey_problem = (!problems.is_empty()).then(|| problems.join(", "));
+    }
+
+    fn command(&self, command: Value) {
         if let Some(remote) = &self.remote {
-            remote.command(json!({ "type": kind }));
+            remote.command(command);
         }
     }
 
-    fn card(&mut self, ui: &mut egui::Ui) {
-        let Some(_) = &self.remote else {
-            ui.label(remote::NOT_FROM_NOCTORIUM);
-            return;
+    fn act(&mut self, action: Action) {
+        let (volume, track) = {
+            let now = self.now.lock().unwrap();
+            (now.volume, now.track.clone())
         };
+        match action {
+            Action::Controls => self.open = !self.open,
+            Action::PlayPause => self.command(json!({ "type": "toggle" })),
+            Action::Next => self.command(json!({ "type": "next" })),
+            Action::Previous => self.command(json!({ "type": "previous" })),
+            Action::Like if !track.is_null() => self.command(json!({ "type": "like", "track": track })),
+            Action::Like => {}
+            Action::VolumeUp => self.command(json!({ "type": "volume", "value": (volume + 0.05).min(1.0) })),
+            Action::VolumeDown => self.command(json!({ "type": "volume", "value": (volume - 0.05).max(0.0) })),
+        }
+    }
+
+    /// The cover for the playing song: asked for once per song, on a thread, and made a texture when it comes.
+    fn cover(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        let key = self.now.lock().unwrap().key.clone();
+        if let Some((song, Some(image))) = self.cover_arrived.lock().unwrap().take() {
+            self.cover = Some((song.clone(), ctx.load_texture(format!("cover-{song}"), image, egui::TextureOptions::LINEAR)));
+        }
+        if key != self.cover_wanted {
+            self.cover_wanted = key.clone();
+            if let (Some(song), Some(address)) = (key.clone(), self.address.clone()) {
+                let (arrived, wake) = (self.cover_arrived.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let image = fetch_cover(&address, &song);
+                    *arrived.lock().unwrap() = Some((song, image));
+                    wake.request_repaint();
+                });
+            }
+        }
+        self.cover.as_ref().filter(|(song, _)| Some(song) == key.as_ref()).map(|(_, texture)| texture.id())
+    }
+
+    fn card(&mut self, ui: &mut egui::Ui, cover: Option<egui::TextureId>, colours: ([u8; 3], [u8; 3], [u8; 3])) {
+        let s = self.settings.clone();
+        let scale = s.scale as f32 / 100.0;
+        let (_, [tr, tg, tb], [ar, ag, ab]) = colours;
+        let text = Color32::from_rgb(tr, tg, tb);
+        let faint = Color32::from_rgba_unmultiplied(tr, tg, tb, 170);
+        let fainter = Color32::from_rgba_unmultiplied(tr, tg, tb, 110);
+        let accent = Color32::from_rgb(ar, ag, ab);
+        let size = s.font_size as f32 * scale;
+        if self.remote.is_none() {
+            ui.label(RichText::new(remote::NOT_FROM_NOCTORIUM).color(text).size(size));
+            return;
+        }
         let at = Instant::now();
         let now = self.now.lock().unwrap();
-        if now.lost {
-            ui.label(egui::RichText::new("Waiting for Noctorium…").weak());
-        }
-        match &now.song {
-            Some((title, artist)) => {
-                ui.label(egui::RichText::new(title).strong().size(15.0));
-                ui.label(egui::RichText::new(artist).weak());
-                if now.duration_ms > 0 {
-                    let position = now.position(at);
-                    ui.add(egui::ProgressBar::new(position as f32 / now.duration_ms as f32).desired_height(4.0));
-                    ui.label(egui::RichText::new(format!("{} / {}", clock(position), clock(now.duration_ms))).small().weak());
+        let title_font = if s.bold_title { egui::FontId::new(size, egui::FontFamily::Name("bold".into())) } else { egui::FontId::proportional(size) };
+        let (title, artist) = now.song.clone().unwrap_or_else(|| ((if now.lost { "Waiting for Noctorium…" } else { "Nothing playing" }).into(), String::new()));
+        let liked = now.liked();
+        let pill = s.layout == "pill";
+        ui.horizontal(|ui| {
+            if s.show_cover {
+                let side = s.cover_size as f32 * scale * if pill { 0.5 } else { 1.0 };
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                let radius = CornerRadius::same((6.0 * scale) as u8);
+                match cover {
+                    Some(texture) => {
+                        egui::Image::new((texture, Vec2::splat(side))).corner_radius(radius).paint_at(ui, rect);
+                    }
+                    None => {
+                        ui.painter().rect_filled(rect, radius, accent.gamma_multiply(0.4));
+                    }
                 }
             }
-            None => {
-                ui.label(egui::RichText::new("Nothing playing").weak());
-            }
-        }
-        if let Some((text, bad, when)) = &now.notice {
-            if at.saturating_duration_since(*when) < Duration::from_secs(4) {
-                let text = egui::RichText::new(text).small();
-                ui.label(if *bad { text.color(ui.visuals().error_fg_color) } else { text });
-            }
-        }
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let line = if pill && s.show_artist && !artist.is_empty() { format!("{title} — {artist}") } else { title.clone() };
+                    ui.add(egui::Label::new(RichText::new(line).font(title_font.clone()).color(text)).truncate());
+                    if s.show_like && liked {
+                        ui.label(RichText::new("♥").color(accent).size(size));
+                    }
+                    if s.show_bars && now.playing {
+                        bars(ui, accent, size, at);
+                    }
+                });
+                if !pill && s.show_artist && !artist.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&artist).color(faint).size(size * 0.85)).truncate());
+                }
+                if !pill && now.duration_ms > 0 {
+                    let position = now.position(at);
+                    if s.show_progress {
+                        progress(ui, position as f32 / now.duration_ms as f32, accent, fainter, scale);
+                    }
+                    if s.show_times {
+                        ui.label(RichText::new(format!("{} / {}", clock(position), clock(now.duration_ms))).color(faint).size(size * 0.7));
+                    }
+                }
+                if s.show_up_next {
+                    if let Some((next, by)) = now.up_next() {
+                        ui.add(egui::Label::new(RichText::new(format!("Up next: {next} — {by}")).color(faint).size(size * 0.75)).truncate());
+                    }
+                }
+                if s.show_notices {
+                    if let Some((said, bad, when)) = &now.notice {
+                        if at.saturating_duration_since(*when) < Duration::from_secs(4) {
+                            let said = RichText::new(said).size(size * 0.75);
+                            ui.label(if *bad { said.color(ui.visuals().error_fg_color) } else { said.color(faint) });
+                        }
+                    }
+                }
+                if s.moving {
+                    ui.label(RichText::new("Drag me where you want me. Switch “Move it” off in Noctorium when done.").color(accent).size(size * 0.7));
+                } else if !self.open && s.show_hint && !pill {
+                    let hint = self.hotkey_problem.clone().unwrap_or_else(|| if s.hotkey_controls.is_empty() { String::new() } else { format!("{}: controls", s.hotkey_controls) });
+                    if !hint.is_empty() {
+                        ui.label(RichText::new(hint).color(fainter).size(size * 0.65));
+                    }
+                }
+            });
+        });
         if !self.open {
-            let hint = self.hotkey_problem.clone().unwrap_or_else(|| format!("{HOTKEY_NAME}: controls and queue"));
-            ui.label(egui::RichText::new(hint).small().weak());
             return;
         }
-        let playing = now.playing;
-        let (queue, current) = (now.queue.clone(), now.current);
+        let (playing, duration, position, volume) = (now.playing, now.duration_ms, now.position(at), now.volume);
+        let (shuffle, repeat) = (now.shuffle, now.repeat.clone());
+        let (queue, current, track) = (now.queue.clone(), now.current, now.track.clone());
         drop(now);
+        ui.add_space(6.0 * scale);
         ui.horizontal(|ui| {
-            if ui.button("⏮").on_hover_text("Previous").clicked() {
-                self.command("previous");
+            let button = |ui: &mut egui::Ui, label: &str, on: bool, what: &str| {
+                let shown = RichText::new(label).size(size * 1.1).color(if on { accent } else { text });
+                ui.add(egui::Button::new(shown).frame(false)).on_hover_text(what).clicked()
+            };
+            if button(ui, "🔀", shuffle, "Shuffle") {
+                self.command(json!({ "type": "shuffle" }));
             }
-            if ui.button(if playing { "⏸" } else { "▶" }).on_hover_text(if playing { "Pause" } else { "Play" }).clicked() {
-                self.command("toggle");
+            if button(ui, "⏮", false, "Previous") {
+                self.command(json!({ "type": "previous" }));
             }
-            if ui.button("⏭").on_hover_text("Next").clicked() {
-                self.command("next");
+            if button(ui, if playing { "⏸" } else { "▶" }, false, if playing { "Pause" } else { "Play" }) {
+                self.command(json!({ "type": "toggle" }));
+            }
+            if button(ui, "⏭", false, "Next") {
+                self.command(json!({ "type": "next" }));
+            }
+            if button(ui, if repeat == "ONE" { "🔂" } else { "🔁" }, repeat != "OFF", "Repeat") {
+                self.command(json!({ "type": "repeat" }));
+            }
+            if !track.is_null() && button(ui, if liked { "♥" } else { "♡" }, liked, if liked { "Unlike" } else { "Like" }) {
+                self.command(json!({ "type": "like", "track": track }));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("✕").on_hover_text("Close the overlay").clicked() {
+                if button(ui, "✕", false, "Turn the overlay off") {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
         });
-        ui.separator();
-        ui.label(egui::RichText::new("Queue").strong());
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        if duration > 0 {
+            let mut at = position as f32 / 1000.0;
+            let seek = ui.add(egui::Slider::new(&mut at, 0.0..=duration as f32 / 1000.0).show_value(false).text(RichText::new("Seek").color(faint)));
+            if seek.drag_stopped() || (seek.changed() && !seek.dragged()) {
+                self.command(json!({ "type": "seek", "positionMs": (at * 1000.0) as i64 }));
+            }
+        }
+        let mut level = volume;
+        if ui.add(egui::Slider::new(&mut level, 0.0..=1.0).show_value(false).text(RichText::new("Volume").color(faint))).changed() {
+            self.command(json!({ "type": "volume", "value": level }));
+            self.now.lock().unwrap().volume = level;
+        }
+        ui.add_space(4.0 * scale);
+        ui.label(RichText::new("Queue").font(egui::FontId::new(size * 0.85, egui::FontFamily::Name("bold".into()))).color(text));
+        let row = size * 1.6;
+        egui::ScrollArea::vertical().max_height(row * s.queue_rows as f32).show(ui, |ui| {
             if queue.is_empty() {
-                ui.label(egui::RichText::new("The queue is empty.").weak());
+                ui.label(RichText::new("The queue is empty.").color(faint).size(size * 0.8));
             }
             for (index, (title, artist)) in queue.iter().enumerate() {
-                if ui.selectable_label(current == Some(index), format!("{title} — {artist}")).clicked() {
-                    if let Some(remote) = &self.remote {
-                        remote.command(json!({ "type": "jump", "index": index }));
-                    }
+                let here = current == Some(index);
+                let label = RichText::new(format!("{title} — {artist}")).size(size * 0.8).color(if here { accent } else { text });
+                if ui.add(egui::Button::selectable(here, label).truncate()).clicked() {
+                    self.command(json!({ "type": "jump", "index": index }));
                 }
             }
         });
-        ui.label(egui::RichText::new(format!("{HOTKEY_NAME}: back to the game")).small().weak());
+        if !s.hotkey_controls.is_empty() {
+            ui.label(RichText::new(format!("{}: back to the game", s.hotkey_controls)).color(fainter).size(size * 0.65));
+        }
     }
+
+    /// The window fitted to the card and put where the settings say, once the card's size is known.
+    fn place(&mut self, ctx: &egui::Context, card: Vec2) {
+        let size = card + Vec2::splat(PAD * 2.0);
+        if (size - self.size).length() > 1.0 {
+            self.size = size;
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            self.placed = None;
+        }
+        let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+        let area = match screens().get(self.settings.screen).or(screens().first()) {
+            Some([x, y, w, h]) => [x / points, y / points, w / points, h / points],
+            None => {
+                let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
+                [0.0, 0.0, monitor.x, monitor.y]
+            }
+        };
+        let [x, y] = settings::place(&self.settings, area, [size.x, size.y]);
+        let wanted = egui::pos2(x - if self.settings.corner == "custom" { 0.0 } else { PAD }, y - if self.settings.corner == "custom" { 0.0 } else { PAD });
+        if self.settings.moving {
+            // Dragged by the window system: where it ends up is written back, which makes it the overlay's place.
+            if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+                let pressed = ctx.input(|i| i.pointer.any_down());
+                if !pressed && self.placed.is_some_and(|p| (p - outer.min).length() > 2.0) {
+                    self.file.save_place(outer.min.x.round() as i32, outer.min.y.round() as i32);
+                    self.placed = Some(outer.min);
+                }
+            }
+        }
+        if self.placed != Some(wanted) && (!self.settings.moving || self.placed.is_none()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(wanted));
+            self.placed = Some(wanted);
+        }
+    }
+}
+
+/// A little equaliser, drawn rather than measured, while music plays.
+fn bars(ui: &mut egui::Ui, colour: Color32, size: f32, at: Instant) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(size * 1.2, size), Sense::hover());
+    let t = at.elapsed().as_secs_f32() + (std::process::id() % 97) as f32 + ui.ctx().input(|i| i.time) as f32;
+    let width = rect.width() / 4.0;
+    for bar in 0..4 {
+        let height = rect.height() * (0.3 + 0.7 * ((t * (3.0 + bar as f32 * 1.3)).sin() * 0.5 + 0.5));
+        let left = rect.left() + bar as f32 * width;
+        let shape = egui::Rect::from_min_max(egui::pos2(left + 1.0, rect.bottom() - height), egui::pos2(left + width - 1.0, rect.bottom()));
+        ui.painter().rect_filled(shape, CornerRadius::same(1), colour);
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(60));
+}
+
+fn progress(ui: &mut egui::Ui, fraction: f32, fill: Color32, track: Color32, scale: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0 * scale), Sense::hover());
+    let radius = CornerRadius::same((2.0 * scale) as u8);
+    ui.painter().rect_filled(rect, radius, track);
+    let mut done = rect;
+    done.set_width(rect.width() * fraction.clamp(0.0, 1.0));
+    ui.painter().rect_filled(done, radius, fill);
 }
 
 impl eframe::App for Overlay {
@@ -233,26 +598,67 @@ impl eframe::App for Overlay {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while self.pressed.try_recv().is_ok() {
-            self.open = !self.open;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!self.open));
-            // The command is carried out after this frame: the next one sets the opacity again.
-            ctx.request_repaint();
+        if let Some(settings) = self.file.changed() {
+            self.apply(ctx, settings);
+        }
+        while let Ok(id) = self.pressed.try_recv() {
+            if let Some(&(_, action)) = self.hotkeys.iter().find(|(key, _)| key.id() == id) {
+                self.act(action);
+            }
+        }
+        let takes_clicks = self.open || self.settings.moving;
+        if self.passthrough != Some(!takes_clicks) {
+            self.passthrough = Some(!takes_clicks);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!takes_clicks));
         }
         self.show_layered();
+        let s = self.settings.clone();
+        let (playing, since) = {
+            let now = self.now.lock().unwrap();
+            (now.playing, now.changed.map(|c| c.elapsed()))
+        };
+        let shown = settings::shows(&s, playing, self.open, since);
+        let fade = if s.motion == 0 { 0.0 } else { 0.25 * 100.0 / s.motion as f32 };
+        let alpha = ctx.animate_bool_with_time(egui::Id::new("shown"), shown, fade);
+        let cover = self.cover(ctx);
+        let colours = s.colours();
+        let ([br, bg, bb], _, [ar, ag, ab]) = colours;
+        let scale = s.scale as f32 / 100.0;
+        let mut card = Vec2::ZERO;
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(egui::Color32::from_rgba_unmultiplied(14, 14, 22, 225))
-                .corner_radius(12.0)
-                .inner_margin(12.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.card(ui);
-                });
+            if alpha <= 0.0 {
+                return;
+            }
+            ui.multiply_opacity(alpha);
+            let accent = Color32::from_rgb(ar, ag, ab);
+            let radius = (s.corner_radius as f32 * scale).min(255.0);
+            let mut frame = egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(br, bg, bb, (s.opacity.min(100) * 255 / 100) as u8))
+                .corner_radius(radius)
+                .inner_margin(if s.layout == "pill" { egui::Margin::symmetric((14.0 * scale) as i8, (6.0 * scale) as i8) } else { egui::Margin::same((12.0 * scale) as i8) })
+                .outer_margin(PAD);
+            if s.border_width > 0 {
+                frame = frame.stroke(Stroke::new(s.border_width as f32 * scale, accent));
+            }
+            if s.glow {
+                frame = frame.shadow(egui::Shadow { offset: [0, 0], blur: 14, spread: 1, color: accent.gamma_multiply(0.8) });
+            } else if s.shadow {
+                frame = frame.shadow(egui::Shadow { offset: [0, 3], blur: 12, spread: 0, color: Color32::from_black_alpha(if s.opacity == 0 { 90 } else { 130 }) });
+            }
+            let shown = frame.show(ui, |ui| {
+                ui.set_width(s.width as f32 * scale);
+                self.card(ui, cover, colours);
+            });
+            card = shown.response.rect.size() - Vec2::splat(PAD * 2.0);
+            if s.moving && shown.response.interact(Sense::drag()).drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
         });
-        if self.now.lock().unwrap().playing {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        if card != Vec2::ZERO {
+            self.place(ctx, card);
         }
+        // Often enough for the time, the show modes and the settings file to be followed.
+        ctx.request_repaint_after(Duration::from_millis(if playing && shown { 250 } else { 500 }));
     }
 }
 
@@ -261,7 +667,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Noctorium Overlay")
             .with_position([24.0, 24.0])
-            .with_inner_size([340.0, 440.0])
+            .with_inner_size([380.0, 160.0])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -285,15 +691,31 @@ mod tests {
     #[test]
     fn playback_and_queue_are_read() {
         let mut now = Now::default();
-        let track = json!({ "title": "Song", "artistLine": "Someone", "artists": [] });
-        now.take(part("playback", json!({ "status": "playing", "track": track, "positionMs": 1000, "durationMs": 5000 })));
-        now.take(part("queue", json!({ "tracks": [track, { "title": "Other", "artists": [{ "name": "A" }, { "name": "B" }] }], "currentIndex": 1 })));
+        let track = json!({ "title": "Song", "artistLine": "Someone", "artists": [], "queueKey": "q1", "provider": "YOUTUBE_MUSIC", "id": "abc" });
+        now.take(part("playback", json!({ "status": "playing", "track": track, "positionMs": 1000, "durationMs": 5000, "volume": 0.5 })));
+        now.take(part("queue", json!({ "tracks": [track, { "title": "Other", "artists": [{ "name": "A" }, { "name": "B" }] }], "currentIndex": 0, "shuffle": true, "repeat": "ALL" })));
         assert_eq!(now.song, Some(("Song".into(), "Someone".into())));
         assert!(now.playing);
-        assert_eq!(now.queue[1], ("Other".into(), "A, B".into()));
-        assert_eq!(now.current, Some(1));
+        assert_eq!(now.volume, 0.5);
+        assert_eq!(now.up_next(), Some(&("Other".into(), "A, B".into())));
+        assert!(now.shuffle);
+        assert!(!now.liked());
+        now.take(part("likes", json!({ "keys": ["yt:abc"] })));
+        assert!(now.liked());
         now.take(part("queue", json!({ "tracks": [], "currentIndex": 3 })));
         assert_eq!(now.current, None);
+    }
+
+    #[test]
+    fn a_new_song_is_noticed_once() {
+        let mut now = Now::default();
+        let playing = |key: &str| part("playback", json!({ "status": "playing", "track": { "title": "T", "queueKey": key } }));
+        now.take(playing("a"));
+        let first = now.changed.unwrap();
+        now.take(playing("a"));
+        assert_eq!(now.changed, Some(first));
+        now.take(playing("b"));
+        assert_ne!(now.changed, Some(first));
     }
 
     #[test]
@@ -315,5 +737,12 @@ mod tests {
         now.take(part("likes", json!({})));
         assert!(!now.lost);
         assert_eq!(clock(61_000), "1:01");
+    }
+
+    #[test]
+    fn hotkeys_are_read_as_noctorium_writes_them() {
+        assert!(HotKey::from_str("alt+shift+KeyN").is_ok());
+        assert!(HotKey::from_str("ctrl+alt+Space").is_ok());
+        assert!(HotKey::from_str("nonsense key").is_err());
     }
 }
