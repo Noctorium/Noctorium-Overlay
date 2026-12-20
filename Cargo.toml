@@ -20,7 +20,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 url = "2"
 raw-window-handle = "0.6"
 # The wire's parts as types and the state they make, for the full-screen layer's panels.
-noctorium-client = { git = "https://github.com/Noctorium/noctorium-client" }
+noctorium-client = { path = "../client" }
 
 [target."cfg(windows)".dependencies]
 # Click-through makes the window layered, and a layered window with no opacity set is never drawn.
