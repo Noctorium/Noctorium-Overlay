@@ -1,6 +1,6 @@
 [package]
 name = "noctorium-overlay"
-version = "0.74.1"
+version = "0.75.0"
 edition = "2021"
 description = "Noctorium Overlay: now playing, the controls and the queue over a game, as a front-end of Noctorium"
 license = "GPL-3.0-only"
