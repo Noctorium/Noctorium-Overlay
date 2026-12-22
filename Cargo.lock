@@ -1378,7 +1378,7 @@ dependencies = [
 
 [[package]]
 name = "noctorium-overlay"
-version = "0.75.0"
+version = "0.75.1"
 dependencies = [
  "eframe",
  "global-hotkey",
