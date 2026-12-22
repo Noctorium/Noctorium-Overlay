@@ -46,7 +46,6 @@ fn like_key(track: &Value) -> Option<String> {
         "SOUNDCLOUD" => "sc",
         "SPOTIFY" => "spotify",
         "BANDCAMP" => "bc",
-        "VK" => "vk",
         "APPLE_MUSIC" => "am",
         "DEEZER" => "dz",
         "TIDAL" => "td",
