@@ -1368,6 +1368,7 @@ dependencies = [
 [[package]]
 name = "noctorium-client"
 version = "0.70.0"
+source = "git+https://github.com/Noctorium/noctorium-frontends?tag=v1.0.0#2daa5dea41bab52547f502e05e1ef713596400b4"
 dependencies = [
  "js-sys",
  "serde",
@@ -1378,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "noctorium-overlay"
-version = "0.75.1"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "global-hotkey",
