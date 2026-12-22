@@ -1,26 +1,31 @@
-> **Moved.** This is now [`overlay/`](https://github.com/Noctorium/noctorium-frontends/tree/main/overlay) in [noctorium-frontends](https://github.com/Noctorium/noctorium-frontends), with its history. This repository is archived; its builds are in [noctorium-frontend-builds](https://github.com/Noctorium/noctorium-frontend-builds/releases).
+# Noctorium Overlay
 
-# Noctorium Electron
+Now playing, the controls, the queue, search, lyrics and the library over a borderless or windowed game, for [Noctorium](https://github.com/Noctorium/Noctorium-Installer). Rust and egui.
 
-A front-end of Noctorium: the whole player, every service and setting, in a Electron window. It is not installed on its own: Noctorium downloads it from **Settings › Front end**, for the same version as itself, and opens it from there.
+It is not installed on its own. Noctorium downloads it from **Settings › Overlay**, opens it with the address of the wire it serves on this computer only, and keeps it up to date.
 
-## How it works
-
-1. **Noctorium is the engine.** It plays the music and keeps the sign-ins, the library and the queue. When it opens this front-end it serves the player's page on this computer only, behind a key, and passes the address in `NOCTORIUM_ADDRESS`.
-2. **This window shows that page.** Started any other way, it says to open it from Noctorium's Settings › Front end; an address that is not on this computer is refused.
-3. **Noctorium waits in the tray** while this is open, and its window comes back when this closes.
-
-## Running and building
+## Building
 
 ```bash
-npm install
-NOCTORIUM_ADDRESS=http://127.0.0.1:7320/?key=… npm start   # against a running Noctorium
-npm test                                               # which addresses it takes
-npm run dist                                           # package it for this system
-NOCTORIUM_SCREENSHOT=shot.png npm start                # a picture of the window once the player is up, then quit
+cargo test
+cargo build --release
+NOCTORIUM_ADDRESS="http://127.0.0.1:7320/?key=…" cargo run   # against a running Noctorium
 ```
 
-Noctorium's release has it as `noctorium-frontend-electron-<system>.zip`, with a `frontend.json` naming the program.
+The wire's types and the connection are `noctorium-client`, from [noctorium-frontends](https://github.com/Noctorium/noctorium-frontends), pinned to a tag in `Cargo.toml`. To work on both at once, put this in `.cargo/config.toml`:
+
+```toml
+paths = ["../noctorium-frontends/client"]
+```
+
+## Releasing
+
+Versions are this repository's own, not Noctorium's.
+
+1. Raise `version` in `Cargo.toml` and write what changed in `NOTES.md`.
+2. Push a tag `v<version>`. [build.yml](.github/workflows/build.yml) publishes the four zips, `SHA256SUMS.txt` and a file named `wire-<number>`.
+
+`WIRE` holds the number of the wire it speaks, explained in Noctorium-Base's `web/WIRE.md`. Noctorium takes the newest release with its own number.
 
 ## License
 
