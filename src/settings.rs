@@ -19,6 +19,8 @@ pub struct Settings {
     pub y: i32,
     pub moving: bool,
     pub screen: usize,
+    /// The screen by its name, from the list the overlay writes (see [`SettingsFile::save_screens`]); blank is `screen`.
+    pub screen_name: String,
     pub scale: u32,
     pub width: u32,
     pub queue_rows: usize,
@@ -75,6 +77,7 @@ impl Default for Settings {
             y: 24,
             moving: false,
             screen: 0,
+            screen_name: String::new(),
             scale: 100,
             width: 340,
             queue_rows: 8,
@@ -271,15 +274,23 @@ impl SettingsFile {
         }
     }
 
-    /// Where the overlay was dragged to, kept in the file with everything else as it is.
-    pub fn save_place(&mut self, x: i32, y: i32) {
-        let Some(path) = &self.path else { return };
-        let mut all: serde_json::Value = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
-        all["x"] = x.into();
-        all["y"] = y.into();
-        all["corner"] = "custom".into();
-        if let Ok(text) = serde_json::to_string_pretty(&all) {
-            let _ = std::fs::write(path, text);
+    /// Where the overlay was dragged to, and onto which screen, kept in the file with everything else as it is.
+    pub fn save_place(&mut self, x: i32, y: i32, screen: Option<(usize, &str)>) {
+        self.write(|all| {
+            all["x"] = x.into();
+            all["y"] = y.into();
+            all["corner"] = "custom".into();
+            if let Some((index, name)) = screen {
+                all["screen"] = index.into();
+                all["screenName"] = name.into();
+            }
+        });
+    }
+
+    /// The screens there are, for Noctorium to offer: overlay-screens.json, beside the settings.
+    pub fn save_screens(&self, screens: &serde_json::Value) {
+        if let Some(path) = &self.path {
+            let _ = std::fs::write(path.with_file_name("overlay-screens.json"), screens.to_string());
         }
     }
 }

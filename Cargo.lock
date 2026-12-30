@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "noctorium-overlay"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "eframe",
  "global-hotkey",
@@ -1391,6 +1391,7 @@ dependencies = [
  "tungstenite",
  "url",
  "windows-sys 0.61.2",
+ "x11rb",
 ]
 
 [[package]]

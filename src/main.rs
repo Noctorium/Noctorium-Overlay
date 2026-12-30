@@ -11,6 +11,8 @@
 mod layer;
 mod remote;
 mod settings;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
 use global_hotkey::hotkey::HotKey;
@@ -160,36 +162,55 @@ fn fetch_cover(address: &str, song: &str) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], image.as_raw()))
 }
 
-/// The screens' work areas (left, top, width, height) in pixels, the main one first, or with `whole` the whole screens, taskbar and all, for the full-screen layer.
+/// A screen, in pixels (left, top, width, height): all of it, and the part panels and taskbars leave free.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    /// The system's own name for it, such as DP-1 or DISPLAY2.
+    pub name: String,
+    pub main: bool,
+    pub whole: [f32; 4],
+    pub work: [f32; 4],
+}
+
+/// The screens, the main one first.
 #[cfg(windows)]
-fn areas(whole: bool) -> Vec<[f32; 4]> {
+fn screens() -> Vec<Screen> {
     use windows_sys::Win32::Foundation::{LPARAM, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW};
     unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, found: LPARAM) -> i32 {
-        let (found, whole) = unsafe { &mut *(found as *mut (Vec<([f32; 4], bool)>, bool)) };
-        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         // SAFETY: found is the Vec below, for the length of EnumDisplayMonitors.
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } != 0 {
-            let r = if *whole { info.rcMonitor } else { info.rcWork };
-            found.push(([r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32], info.dwFlags & 1 != 0));
+        let found = unsafe { &mut *(found as *mut Vec<Screen>) };
+        let mut info: MONITORINFOEXW = unsafe { std::mem::zeroed() };
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut _) } != 0 {
+            let area = |r: RECT| [r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32];
+            let name = String::from_utf16_lossy(&info.szDevice);
+            let name = name.trim_end_matches('\0').trim_start_matches(r"\\.\").to_string();
+            found.push(Screen { name, main: info.monitorInfo.dwFlags & 1 != 0, whole: area(info.monitorInfo.rcMonitor), work: area(info.monitorInfo.rcWork) });
         }
         1
     }
-    let mut found: (Vec<([f32; 4], bool)>, bool) = (Vec::new(), whole);
+    let mut found: Vec<Screen> = Vec::new();
     // SAFETY: the callback writes only to `found`, which outlives the call.
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut found as *mut _ as LPARAM) };
-    let mut found = found.0;
-    found.sort_by_key(|(_, main)| !main);
-    found.into_iter().map(|(area, _)| area).collect()
+    found.sort_by_key(|screen| !screen.main);
+    found
 }
 
-#[cfg(not(windows))]
-fn areas(_whole: bool) -> Vec<[f32; 4]> {
-    // shortcut: only the screen the overlay is on, elsewhere than Windows; enumerate monitors there if asked for.
-    Vec::new()
+/// Which of the screens is the overlay's: the one of that name, or without a name the one of that number. The main one
+/// stands in for a screen that is not there now.
+fn chosen<'a>(screens: &'a [Screen], name: &str, index: usize) -> Option<&'a Screen> {
+    let found = if name.is_empty() { screens.get(index) } else { screens.iter().find(|screen| screen.name == name) };
+    found.or(screens.first())
 }
 
+/// The number of the screen with a point on it, in pixels.
+fn screen_at(screens: &[Screen], [x, y]: [f32; 2]) -> Option<usize> {
+    screens.iter().position(|screen| {
+        let [left, top, width, height] = screen.whole;
+        x >= left && x < left + width && y >= top && y < top + height
+    })
+}
 /// System typefaces when there are some: egui's own has no bold.
 fn fonts(ctx: &egui::Context) {
     let candidates: &[(&str, &[&str])] = &[
@@ -231,7 +252,7 @@ struct Overlay {
     cover_wanted: Option<String>,
     cover_arrived: Arc<Mutex<Option<Arrived>>>,
     /// What was last asked of the window, so it is asked again only when it changes.
-    passthrough: Option<bool>,
+    passthrough: Option<(bool, Vec2)>,
     size: Vec2,
     placed: Option<egui::Pos2>,
     /// The window, on Windows: see [`Overlay::show_layered`].
@@ -241,6 +262,14 @@ struct Overlay {
     layer: layer::Layer,
     /// The card's size when last drawn, to place it inside the window while that covers the screen.
     card_size: Vec2,
+    screens: Vec<Screen>,
+    /// When the screens were last asked for: one can be plugged in while the overlay runs.
+    screens_asked: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    x11: Option<std::rc::Rc<x11::X11>>,
+    /// Where in the window it was taken hold of, in pixels, while it is dragged.
+    #[cfg(target_os = "linux")]
+    held: Option<[f32; 2]>,
 }
 
 /// The window's handle, on Windows.
@@ -252,7 +281,40 @@ fn hwnd(cc: &eframe::CreationContext) -> Option<isize> {
     }
 }
 
+/// The window's own connection to X11, on Linux.
+#[cfg(target_os = "linux")]
+fn x11(cc: &eframe::CreationContext) -> Option<std::rc::Rc<x11::X11>> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let window = match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Xlib(handle) => handle.window as u32,
+        RawWindowHandle::Xcb(handle) => handle.window.get(),
+        _ => return None,
+    };
+    x11::X11::new(window).map(std::rc::Rc::new)
+}
+
 impl Overlay {
+    /// The screens asked for again every other second, and said to Noctorium when they are others than before.
+    fn look_for_screens(&mut self) {
+        if self.screens_asked.is_some_and(|asked| asked.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        #[cfg(windows)]
+        let found = screens();
+        #[cfg(target_os = "linux")]
+        let found = self.x11.as_ref().map(|x11| x11.screens()).unwrap_or_default();
+        // shortcut: no list of screens on a Mac, so the overlay stays on the screen it opened on; ask Core Graphics there when wanted.
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let found: Vec<Screen> = Vec::new();
+        if self.screens_asked.is_none() || found != self.screens {
+            let said: Vec<Value> = found.iter().map(|s| json!({ "name": s.name, "main": s.main, "width": s.whole[2] as i32, "height": s.whole[3] as i32 })).collect();
+            self.file.save_screens(&json!(said));
+            self.screens = found;
+            self.placed = None;
+        }
+        self.screens_asked = Some(Instant::now());
+    }
+
     /// Clicks going through make the window layered (winit adds WS_EX_LAYERED each time), and Windows never draws a
     /// layered window until it is given an opacity: so it is given one, fully opaque, after every change. The
     /// window's own per-pixel transparency still applies.
@@ -314,7 +376,18 @@ impl Overlay {
             full,
             layer: layer::Layer::default(),
             card_size: Vec2::ZERO,
+            screens: Vec::new(),
+            screens_asked: None,
+            #[cfg(target_os = "linux")]
+            x11: x11(cc),
+            #[cfg(target_os = "linux")]
+            held: None,
         };
+        #[cfg(target_os = "linux")]
+        {
+            overlay.layer.x11 = overlay.x11.clone();
+        }
+        overlay.look_for_screens();
         let first = overlay.file.changed().unwrap_or_default();
         overlay.apply(ctx, first);
         overlay
@@ -554,9 +627,8 @@ impl Overlay {
     /// The overlay's screen in points (left, top, width, height): its work area, or with `whole` all of it.
     fn screen_area(&self, ctx: &egui::Context, whole: bool) -> [f32; 4] {
         let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
-        let found = areas(whole);
-        match found.get(self.settings.screen).or(found.first()) {
-            Some([x, y, w, h]) => [x / points, y / points, w / points, h / points],
+        match chosen(&self.screens, &self.settings.screen_name, self.settings.screen) {
+            Some(screen) => (if whole { screen.whole } else { screen.work }).map(|pixels| pixels / points),
             None => {
                 let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(Vec2::new(1920.0, 1080.0));
                 [0.0, 0.0, monitor.x, monitor.y]
@@ -570,6 +642,39 @@ impl Overlay {
 
     fn work_area(&self, ctx: &egui::Context) -> [f32; 4] {
         self.screen_area(ctx, false)
+    }
+
+    /// Where a card of `size` goes, all in points. One dragged onto a screen that is gone goes to a corner instead.
+    fn card_place(&self, ctx: &egui::Context, size: Vec2) -> [f32; 2] {
+        let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+        let middle = [(self.settings.x as f32 + size.x / 2.0) * points, (self.settings.y as f32 + size.y / 2.0) * points];
+        let area = self.work_area(ctx);
+        if self.settings.corner == "custom" && !self.screens.is_empty() && screen_at(&self.screens, middle).is_none() {
+            return settings::place(&Settings { corner: "topLeft".into(), ..self.settings.clone() }, area, [size.x, size.y]);
+        }
+        settings::place(&self.settings, area, [size.x, size.y])
+    }
+
+    /// Dragged by the window system, or on Linux by the overlay: no window manager looks after its window there.
+    fn drag(&mut self, card: &egui::Response) {
+        #[cfg(target_os = "linux")]
+        if let Some(x11) = &self.x11 {
+            let (outer, points) = card.ctx.input(|i| (i.viewport().outer_rect, i.viewport().native_pixels_per_point.unwrap_or(1.0)));
+            if card.drag_started() {
+                self.held = x11.pointer().zip(outer).map(|([x, y], outer)| [x - outer.min.x * points, y - outer.min.y * points]);
+            }
+            if card.drag_stopped() {
+                self.held = None;
+            }
+            if let Some(([x, y], [dx, dy])) = x11.pointer().zip(self.held) {
+                card.ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2((x - dx) / points, (y - dy) / points)));
+                card.ctx.request_repaint();
+            }
+            return;
+        }
+        if card.drag_started() {
+            card.ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
     }
 
     /// The full-screen layer, or the panels pinned over the game, on the overlay's screen (see layer.rs).
@@ -592,14 +697,17 @@ impl Overlay {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
             self.placed = None;
         }
-        let [x, y] = settings::place(&self.settings, self.work_area(ctx), [size.x, size.y]);
+        let [x, y] = self.card_place(ctx, size);
         let wanted = egui::pos2(x - if self.settings.corner == "custom" { 0.0 } else { PAD }, y - if self.settings.corner == "custom" { 0.0 } else { PAD });
         if self.settings.moving {
             // Dragged by the window system: where it ends up is written back, which makes it the overlay's place.
             if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
                 let pressed = ctx.input(|i| i.pointer.any_down());
                 if !pressed && self.placed.is_some_and(|p| (p - outer.min).length() > 2.0) {
-                    self.file.save_place(outer.min.x.round() as i32, outer.min.y.round() as i32);
+                    let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0);
+                    let middle = outer.center() * points;
+                    let screen = screen_at(&self.screens, [middle.x, middle.y]).map(|index| (index, self.screens[index].name.as_str()));
+                    self.file.save_place(outer.min.x.round() as i32, outer.min.y.round() as i32, screen);
                     self.placed = Some(outer.min);
                 }
             }
@@ -651,8 +759,15 @@ impl eframe::App for Overlay {
         // The full-screen layer, or panels pinned over the game: the window covers the screen (see layer.rs).
         let full = self.remote.is_some() && self.layer.shown(&self.settings);
         let takes_clicks = if full { self.layer.open } else { self.open || self.settings.moving };
-        if self.passthrough != Some(!takes_clicks) {
-            self.passthrough = Some(!takes_clicks);
+        self.look_for_screens();
+        #[cfg(target_os = "linux")]
+        if let Some(x11) = &self.x11 {
+            x11.raise();
+        }
+        // X11 is told which part of the window takes clicks, so again whenever the window has another size.
+        let sized = if cfg!(target_os = "linux") && takes_clicks { ctx.screen_rect().size() } else { Vec2::ZERO };
+        if self.passthrough != Some((!takes_clicks, sized)) {
+            self.passthrough = Some((!takes_clicks, sized));
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!takes_clicks));
         }
         self.show_layered();
@@ -698,14 +813,14 @@ impl eframe::App for Overlay {
                 overlay.card(ui, cover, colours);
             });
             *card = shown.response.rect.size() - Vec2::splat(PAD * 2.0);
-            if s.moving && !full && shown.response.interact(Sense::drag()).drag_started() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            if s.moving && !full {
+                overlay.drag(&shown.response.interact(Sense::drag()));
             }
         };
         if full {
             // The card where it always is, inside the window that now covers its screen.
             let size = self.card_size + Vec2::splat(PAD * 2.0);
-            let [x, y] = settings::place(&s, self.work_area(ctx), [size.x, size.y]);
+            let [x, y] = self.card_place(ctx, size);
             let inset = if s.corner == "custom" { 0.0 } else { PAD };
             let at = egui::pos2(x - inset - screen[0], y - inset - screen[1]);
             // Under the open layer its Now playing panel stands for it.
@@ -811,6 +926,19 @@ mod tests {
         now.take(part("likes", json!({})));
         assert!(!now.lost);
         assert_eq!(clock(61_000), "1:01");
+    }
+
+    #[test]
+    fn the_chosen_screen_is_found_and_the_main_one_stands_in() {
+        let screen = |name: &str, main, left| Screen { name: name.into(), main, whole: [left, 0.0, 1920.0, 1080.0], work: [left, 0.0, 1920.0, 1040.0] };
+        let two = [screen("DP-1", true, 1920.0), screen("HDMI-1", false, 0.0)];
+        let name = |name: &str, index| chosen(&two, name, index).map(|s| s.name.as_str());
+        assert_eq!(name("", 0), Some("DP-1"));
+        assert_eq!(name("", 1), Some("HDMI-1"));
+        assert_eq!(name("HDMI-1", 0), Some("HDMI-1"));
+        assert_eq!(name("gone", 1), Some("DP-1"));
+        assert_eq!(chosen(&[], "DP-1", 0), None);
+        assert_eq!((screen_at(&two, [10.0, 10.0]), screen_at(&two, [1920.0, 0.0]), screen_at(&two, [-1.0, 0.0])), (Some(1), Some(0), None));
     }
 
     #[test]

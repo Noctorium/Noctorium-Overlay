@@ -40,6 +40,8 @@ pub struct Layer {
     game: Option<isize>,
     /// Whether the keyboard was asked for since it opened.
     focused: bool,
+    #[cfg(target_os = "linux")]
+    pub x11: Option<std::rc::Rc<crate::x11::X11>>,
 }
 
 /// Everything a frame of the layer draws with.
@@ -67,9 +69,9 @@ impl Layer {
         self.open = !self.open;
         self.focused = false;
         if self.open {
-            self.game = foreground();
+            self.game = self.foreground();
         } else if let Some(game) = self.game.take() {
-            give_focus(game);
+            self.give_focus(game);
         }
     }
 
@@ -85,6 +87,11 @@ impl Layer {
         let [_, _, width, height] = frame.screen;
         if self.open && !self.focused {
             self.focused = true;
+            #[cfg(target_os = "linux")]
+            if let Some(x11) = &self.x11 {
+                x11.focus(None);
+            }
+            #[cfg(not(target_os = "linux"))]
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         if self.open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -114,7 +121,8 @@ impl Layer {
                 let (pos, size) = first_place(panel, Vec2::new(width, height));
                 let ([br, bg, bb], _, _) = frame.colours;
                 let window = egui::Window::new(title(panel))
-                    .id(egui::Id::new(("panel", panel)))
+                    // A place of its own on each size of screen: one from a wide screen would lie over the others on a narrow one.
+                    .id(egui::Id::new(("panel", panel, width as i32, height as i32)))
                     .default_pos(pos)
                     .default_size(size - Vec2::splat(26.0)) // less the frame's margin and line
                     .resizable(self.open)
@@ -145,6 +153,34 @@ impl Layer {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         asks
+    }
+
+    /// The window with the keyboard now.
+    fn foreground(&self) -> Option<isize> {
+        #[cfg(windows)]
+        {
+            // SAFETY: no arguments; returns a handle or null.
+            let window = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            (!window.is_null()).then_some(window as isize)
+        }
+        #[cfg(target_os = "linux")]
+        return self.x11.as_ref()?.focused().map(|window| window as isize);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        None
+    }
+
+    fn give_focus(&self, window: isize) {
+        #[cfg(windows)]
+        // SAFETY: a window handle taken from GetForegroundWindow; a closed window is refused, not misused.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window as _);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(x11) = &self.x11 {
+            x11.focus(Some(window as u32));
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = window;
     }
 
     fn search(&mut self, ui: &mut egui::Ui, frame: &Frame, commands: &mut Vec<Value>) {
@@ -357,28 +393,6 @@ fn rgb([r, g, b]: [u8; 3]) -> Color32 {
 fn clock(ms: u64) -> String {
     let seconds = ms / 1000;
     format!("{}:{:02}", seconds / 60, seconds % 60)
-}
-
-/// The window with the keyboard now, on Windows.
-fn foreground() -> Option<isize> {
-    #[cfg(windows)]
-    {
-        // SAFETY: no arguments; returns a handle or null.
-        let window = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-        (!window.is_null()).then_some(window as isize)
-    }
-    #[cfg(not(windows))]
-    None
-}
-
-fn give_focus(window: isize) {
-    #[cfg(windows)]
-    // SAFETY: a window handle taken from GetForegroundWindow; a closed window is refused, not misused.
-    unsafe {
-        windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window as _);
-    }
-    #[cfg(not(windows))]
-    let _ = window;
 }
 
 #[cfg(test)]
